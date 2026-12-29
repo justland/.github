@@ -13,6 +13,19 @@ on:
       pnpm-version:
         type: string
         required: false
+      # The package script to run on every leg, `pnpm <command>`.
+      command:
+        type: string
+        required: false
+        default: 'verify'
+      # A package script that runs the browser tests. When set, it runs once, in its own
+      # job on Ubuntu with Node `lts/*`, and the matrix legs get no browser, so `command`
+      # must not run browser tests. Use it when those tests do not depend on the operating
+      # system.
+      browser-command:
+        type: string
+        required: false
+        default: ''
       coverage_files:
         type: string
         required: false
@@ -58,14 +71,14 @@ jobs:
         run: pnpm install
       - name: Check for Playwright
         id: check-playwright
-        if: inputs.skip-playwright == false
+        if: inputs.skip-playwright == false && inputs.browser-command == ''
         uses: justland/.github/.github/actions/check-playwright@main
       - name: Install playwright browsers
-        if: inputs.skip-playwright == false && steps.check-playwright.outputs.has-playwright == 'true'
+        if: inputs.skip-playwright == false && inputs.browser-command == '' && steps.check-playwright.outputs.has-playwright == 'true'
         uses: justland/.github/.github/actions/setup-playwright@main
 
       - name: Verify
-        run: pnpm verify
+        run: pnpm ${{ inputs.command }}
 
       # Coverage never gates a merge, so this must stay non-fatal: a Codecov outage must
       # not fail `verify` and with it the required `code / all-checks` context.
@@ -78,13 +91,49 @@ jobs:
           files: ${{ inputs.coverage_files }}
           verbose: true
 
+  browser:
+    if: inputs.browser-command != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - name: Install Dependencies
+        run: pnpm install
+      - name: Check for Playwright
+        id: check-playwright
+        if: inputs.skip-playwright == false
+        uses: justland/.github/.github/actions/check-playwright@main
+      - name: Install playwright browsers
+        if: inputs.skip-playwright == false && steps.check-playwright.outputs.has-playwright == 'true'
+        uses: justland/.github/.github/actions/setup-playwright@main
+
+      - name: Verify in the browser
+        run: pnpm ${{ inputs.browser-command }}
+
+      # Coverage from the browser tests exists only here, so this job uploads it too.
+      - name: codecov
+        if: inputs.skip-codecov == false
+        uses: codecov/codecov-action@v7
+        continue-on-error: true
+        with:
+          files: ${{ inputs.coverage_files }}
+          verbose: true
+
   all-checks:
-    needs: [verify]
+    needs: [verify, browser]
     runs-on: ubuntu-latest
     if: always()
     steps:
       - name: All checks passed
         run: |
           if [[ "${{ needs.verify.result }}" != "success" ]]; then
+            exit 1
+          fi
+          # Skipped when the caller sets no `browser-command`.
+          if [[ "${{ needs.browser.result }}" != "success" && "${{ needs.browser.result }}" != "skipped" ]]; then
             exit 1
           fi
